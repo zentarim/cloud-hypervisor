@@ -80,7 +80,10 @@ the server through `NBD_INFO_BLOCK_SIZE` are honoured. Larger guest requests
 are split into several NBD commands.
 
 Discard and write zeroes are offered to the guest when the server supports
-both `NBD_CMD_TRIM` and `NBD_CMD_WRITE_ZEROES`.
+`NBD_CMD_WRITE_ZEROES`. Both are sent as `NBD_CMD_WRITE_ZEROES` without
+`NBD_CMD_FLAG_NO_HOLE`, so the server may deallocate the range but it
+reads back as zeroes, which virtio requires for write zeroes with unmap.
+`NBD_CMD_TRIM` is not used, since it leaves the contents undefined.
 
 ## Timeouts and keep-alive
 

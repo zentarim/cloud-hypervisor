@@ -175,7 +175,7 @@ impl disk_file::Geometry for NbdDisk {
 
 impl disk_file::SparseCapable for NbdDisk {
     fn supports_sparse_operations(&self) -> bool {
-        self.info.has_flag(NBD_FLAG_SEND_TRIM) && self.info.has_flag(NBD_FLAG_SEND_WRITE_ZEROES)
+        self.info.has_flag(NBD_FLAG_SEND_WRITE_ZEROES)
     }
 }
 

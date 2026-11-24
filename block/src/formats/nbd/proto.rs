@@ -35,7 +35,6 @@ pub(crate) const NBD_FLAG_C_NO_ZEROES: u32 = 1 << 1;
 pub(crate) const NBD_FLAG_HAS_FLAGS: u16 = 1 << 0;
 pub(crate) const NBD_FLAG_READ_ONLY: u16 = 1 << 1;
 pub(crate) const NBD_FLAG_SEND_FLUSH: u16 = 1 << 2;
-pub(crate) const NBD_FLAG_SEND_TRIM: u16 = 1 << 5;
 pub(crate) const NBD_FLAG_SEND_WRITE_ZEROES: u16 = 1 << 6;
 pub(crate) const NBD_FLAG_CAN_MULTI_CONN: u16 = 1 << 8;
 
@@ -65,7 +64,6 @@ pub(crate) const NBD_CMD_READ: u16 = 0;
 pub(crate) const NBD_CMD_WRITE: u16 = 1;
 pub(crate) const NBD_CMD_DISC: u16 = 2;
 pub(crate) const NBD_CMD_FLUSH: u16 = 3;
-pub(crate) const NBD_CMD_TRIM: u16 = 4;
 pub(crate) const NBD_CMD_WRITE_ZEROES: u16 = 6;
 
 // Error values carried in replies.

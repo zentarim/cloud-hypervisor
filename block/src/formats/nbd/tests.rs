@@ -161,7 +161,7 @@ fn serve(mut s: UnixStream, config: &ServerConfig, data: &Mutex<Vec<u8>>, log: &
             NBD_CMD_READ if error == NBD_SUCCESS => {
                 reply.extend_from_slice(&data.lock().unwrap()[range]);
             }
-            NBD_CMD_WRITE_ZEROES | NBD_CMD_TRIM if error == NBD_SUCCESS => {
+            NBD_CMD_WRITE_ZEROES if error == NBD_SUCCESS => {
                 data.lock().unwrap()[range].fill(0);
             }
             _ => {}
@@ -184,10 +184,7 @@ fn serve(mut s: UnixStream, config: &ServerConfig, data: &Mutex<Vec<u8>>, log: &
 fn export_info(max_block: u32) -> NbdExportInfo {
     NbdExportInfo {
         size: SIZE as u64,
-        flags: NBD_FLAG_HAS_FLAGS
-            | NBD_FLAG_SEND_FLUSH
-            | NBD_FLAG_SEND_TRIM
-            | NBD_FLAG_SEND_WRITE_ZEROES,
+        flags: NBD_FLAG_HAS_FLAGS | NBD_FLAG_SEND_FLUSH | NBD_FLAG_SEND_WRITE_ZEROES,
         min_block: 512,
         opt_block: 4096,
         max_block,
@@ -291,8 +288,9 @@ fn read_write_round_trip() {
         let commands = server.commands();
         assert_eq!(*commands.last().unwrap(), NBD_CMD_DISC, "{engine:?}");
         assert!(commands.contains(&NBD_CMD_FLUSH));
-        assert!(commands.contains(&NBD_CMD_TRIM));
-        assert!(commands.contains(&NBD_CMD_WRITE_ZEROES));
+        // Both write zeroes and punch hole must leave zeroes behind.
+        let zeroes = commands.iter().filter(|c| **c == NBD_CMD_WRITE_ZEROES);
+        assert_eq!(zeroes.count(), 2, "{engine:?}");
     }
 }
 

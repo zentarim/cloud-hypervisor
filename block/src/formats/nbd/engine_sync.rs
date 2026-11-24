@@ -104,8 +104,11 @@ impl AsyncIo for NbdSync {
         Ok(())
     }
 
+    /// Sent as NBD_CMD_WRITE_ZEROES rather than NBD_CMD_TRIM: the range
+    /// must read back as zeroes, which a trim does not guarantee, since
+    /// guest write zeroes requests with the unmap flag end up here.
     fn punch_hole(&mut self, offset: u64, length: u64, user_data: u64) -> AsyncIoResult<()> {
-        let added = self.tracker.add_trim(offset, length, user_data);
+        let added = self.tracker.add_write_zeroes(offset, length, user_data);
         self.execute(added);
         Ok(())
     }

@@ -90,8 +90,7 @@ pub(crate) struct Tracker {
     pending: HashMap<u64, Pending>,
     /// Largest READ or WRITE command, aligned to the minimum block size.
     max_data: u32,
-    /// Largest TRIM or WRITE_ZEROES command, aligned to the minimum block
-    /// size.
+    /// Largest WRITE_ZEROES command, aligned to the minimum block size.
     max_command: u32,
 }
 
@@ -180,13 +179,10 @@ impl Tracker {
         Added::Chunks(vec![chunk])
     }
 
-    /// Adds a trim request.
-    pub(crate) fn add_trim(&mut self, offset: u64, length: u64, user_data: u64) -> Added {
-        let max = self.max_command;
-        self.add(user_data, None, NBD_CMD_TRIM, offset, length, max)
-    }
-
     /// Adds a write zeroes request.
+    ///
+    /// The server may deallocate the range, since NBD_CMD_FLAG_NO_HOLE is
+    /// not set, but it must read back as zeroes afterwards.
     pub(crate) fn add_write_zeroes(&mut self, offset: u64, length: u64, user_data: u64) -> Added {
         let max = self.max_command;
         self.add(user_data, None, NBD_CMD_WRITE_ZEROES, offset, length, max)
@@ -278,16 +274,16 @@ mod tests {
     #[test]
     fn zero_length_completes_immediately() {
         let mut t = Tracker::new(&info(1, 1 << 20));
-        let Added::Done(Finished::Completion(c)) = t.add_trim(0, 0, 9) else {
+        let Added::Done(Finished::Completion(c)) = t.add_write_zeroes(0, 0, 9) else {
             panic!("expected immediate completion");
         };
         assert_eq!((c.user_data, c.result), (9, 0));
     }
 
     #[test]
-    fn large_trim_split_and_internal_flush() {
+    fn large_write_zeroes_split_and_internal_flush() {
         let mut t = Tracker::new(&info(4096, 1 << 20));
-        let Added::Chunks(chunks) = t.add_trim(0, 5 << 30, 1) else {
+        let Added::Chunks(chunks) = t.add_write_zeroes(0, 5 << 30, 1) else {
             panic!("expected chunks");
         };
         assert_eq!(chunks.len(), 2);
