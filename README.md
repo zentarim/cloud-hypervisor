@@ -4,7 +4,8 @@ This repository is a fork of
 [Cloud Hypervisor](https://github.com/cloud-hypervisor/cloud-hypervisor).
 The upstream project does not accept block-device changes that add
 non-local disk backends such as NBD and iSCSI. This fork carries that work
-so other projects can use it. NBD is the backend implemented here.
+so other projects can use it. NBD and iSCSI are the backends implemented
+here.
 
 The software license is unchanged: Apache-2.0 and BSD-3-Clause, as shipped
 in `LICENSES/`. The SPDX identifier in each file is authoritative.
