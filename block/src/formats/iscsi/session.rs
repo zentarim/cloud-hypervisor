@@ -53,7 +53,7 @@ pub(crate) struct OutPdu {
     pub bhs: Bhs,
     pub data: Vec<libc::iovec>,
     /// Engine identifier of the command whose buffer `data` points into.
-    #[allow(dead_code)]
+    #[cfg_attr(not(feature = "io_uring"), allow(dead_code))]
     pub key: Option<u64>,
 }
 
@@ -246,7 +246,7 @@ impl Session {
 
     /// Forgets every command, for a session that ended. Their buffers
     /// are no longer referenced afterwards.
-    #[allow(dead_code)]
+    #[cfg_attr(not(feature = "io_uring"), allow(dead_code))]
     pub(crate) fn clear_tasks(&mut self) {
         self.tasks.clear();
     }

@@ -265,7 +265,7 @@ impl IscsiConn {
         self.stream.as_raw_fd()
     }
 
-    #[allow(dead_code)]
+    #[cfg_attr(not(feature = "io_uring"), allow(dead_code))]
     pub(crate) fn socket_timeout(&self) -> Option<Duration> {
         self.socket_timeout
     }
@@ -281,7 +281,7 @@ impl IscsiConn {
         )
     }
 
-    #[allow(dead_code)]
+    #[cfg_attr(not(feature = "io_uring"), allow(dead_code))]
     pub(crate) fn is_dead(&self) -> bool {
         self.dead
     }

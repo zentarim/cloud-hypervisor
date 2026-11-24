@@ -21,6 +21,8 @@ use log::{info, warn};
 use crate::block_io_uring_is_supported;
 use crate::disk_file::AsyncFullDiskFile;
 use crate::error::{BlockError, BlockErrorKind, BlockResult};
+#[cfg(feature = "io_uring")]
+use crate::formats::iscsi::io_uring_supported as iscsi_io_uring_supported;
 use crate::formats::iscsi::{IscsiDisk, IscsiOpenOptions, IscsiSocketOptions};
 #[cfg(feature = "io_uring")]
 use crate::formats::nbd::io_uring_supported as nbd_io_uring_supported;
@@ -63,6 +65,7 @@ pub struct IscsiDiskOpenOptions<'a> {
     /// iSCSI name of the initiator.
     pub initiator_name: &'a str,
     pub readonly: bool,
+    pub disable_io_uring: bool,
     pub socket: IscsiSocketOptions,
 }
 
@@ -161,16 +164,33 @@ pub fn open_nbd_disk(options: &NbdDiskOpenOptions<'_>) -> BlockResult<Box<dyn As
 /// - Logs in and queries the logical unit to learn its size, block size
 ///   and limits.
 /// - Rejects write protected logical units for writable disks.
+/// - Prefers the io_uring engine over the synchronous fallback.
 pub fn open_iscsi_disk(
     options: &IscsiDiskOpenOptions<'_>,
 ) -> BlockResult<Box<dyn AsyncFullDiskFile>> {
+    #[cfg(feature = "io_uring")]
+    let use_io_uring = !options.disable_io_uring && {
+        let supported = io_uring_supported() && iscsi_io_uring_supported(&options.socket);
+        if !supported {
+            warn!("io_uring runtime probe failed for iSCSI, using synchronous backend");
+        }
+        supported
+    };
+    #[cfg(not(feature = "io_uring"))]
+    let use_io_uring = false;
+
     let disk = IscsiDisk::open(&IscsiOpenOptions {
         uri: options.uri,
         initiator_name: options.initiator_name,
         readonly: options.readonly,
+        use_io_uring,
         socket: options.socket,
     })?;
-    info!("Opening iSCSI disk with synchronous backend");
+    if use_io_uring {
+        info!("Opening iSCSI disk with io_uring backend");
+    } else {
+        info!("Opening iSCSI disk with synchronous backend");
+    }
     Ok(Box::new(disk))
 }
 

@@ -95,7 +95,7 @@ pub(crate) enum Finished {
     ///
     /// `id` lets pipelining engines match the result to its waiter.
     Internal {
-        #[allow(dead_code)]
+        #[cfg_attr(not(feature = "io_uring"), allow(dead_code))]
         id: u64,
         errno: i32,
     },

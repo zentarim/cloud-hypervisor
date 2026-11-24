@@ -15,7 +15,7 @@
 //! - `scsi` - SCSI commands, parameter data and sense data
 //! - `conn` - connection setup and blocking commands
 //! - `request` - splitting of block requests into SCSI commands
-//! - `engine_sync` - I/O engine
+//! - `engine_sync` / `engine_uring` - I/O engines
 //!
 //! Each virtio queue has its own session, owned by the engine of that
 //! queue, so there is no state shared between threads. SYNCHRONIZE CACHE
@@ -27,6 +27,8 @@
 
 mod conn;
 mod engine_sync;
+#[cfg(feature = "io_uring")]
+mod engine_uring;
 mod login;
 mod pdu;
 mod request;
@@ -47,6 +49,8 @@ pub use self::login::IscsiLoginError;
 use self::request::LuLimits;
 use self::scsi::{BlockLimits, Capacity, ScsiStatus};
 pub use self::uri::{IscsiUri, IscsiUriError};
+#[cfg(feature = "io_uring")]
+use crate::async_io::DiskFileError;
 use crate::async_io::{AsyncIo, BorrowedDiskFd};
 use crate::error::{BlockError, BlockErrorKind, BlockResult};
 use crate::{DiskTopology, disk_file};
@@ -113,6 +117,7 @@ pub struct IscsiOpenOptions<'a> {
     pub uri: &'a str,
     pub initiator_name: &'a str,
     pub readonly: bool,
+    pub use_io_uring: bool,
     pub socket: IscsiSocketOptions,
 }
 
@@ -279,6 +284,7 @@ pub struct IscsiDisk {
     initiator_name: String,
     socket: IscsiSocketOptions,
     info: LuInfo,
+    use_io_uring: bool,
     /// Session opened at open time, consumed by the first engine.
     probe: Mutex<Option<IscsiConn>>,
 }
@@ -302,6 +308,7 @@ impl IscsiDisk {
             initiator_name: options.initiator_name.to_string(),
             socket: options.socket,
             info,
+            use_io_uring: options.use_io_uring,
             probe: Mutex::new(Some(conn)),
         })
     }
@@ -378,6 +385,7 @@ impl disk_file::AsyncDiskFile for IscsiDisk {
             initiator_name: self.initiator_name.clone(),
             socket: self.socket,
             info: self.info,
+            use_io_uring: self.use_io_uring,
             probe: Mutex::new(None),
         }))
     }
@@ -385,12 +393,27 @@ impl disk_file::AsyncDiskFile for IscsiDisk {
     fn create_async_io(&self, _ring_depth: u32) -> BlockResult<Box<dyn AsyncIo>> {
         let conn = self.take_connection()?;
 
+        #[cfg(feature = "io_uring")]
+        if self.use_io_uring {
+            return Ok(Box::new(
+                engine_uring::IscsiUring::new(conn, self.info.limits, self.info.size()).map_err(
+                    |e| BlockError::new(BlockErrorKind::Io, DiskFileError::NewAsyncIo(e)),
+                )?,
+            ));
+        }
+
         Ok(Box::new(IscsiSync::new(
             conn,
             self.info.limits,
             self.info.size(),
         )))
     }
+}
+
+/// Returns true when the io_uring iSCSI engine can be used with `socket`.
+#[cfg(feature = "io_uring")]
+pub(crate) fn io_uring_supported(socket: &IscsiSocketOptions) -> bool {
+    engine_uring::supported(socket.socket_timeout.is_some())
 }
 
 #[cfg(test)]

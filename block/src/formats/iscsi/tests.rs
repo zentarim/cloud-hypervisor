@@ -485,21 +485,34 @@ impl Session {
     }
 }
 
+/// Engines to run the tests with: `true` for io_uring.
+fn engines() -> Vec<bool> {
+    #[allow(unused_mut)]
+    let mut v = vec![false];
+    #[cfg(feature = "io_uring")]
+    if super::engine_uring::supported(true) {
+        v.push(true);
+    }
+    v
+}
+
 fn open_disk(
     target: &FakeTarget,
     readonly: bool,
     socket: IscsiSocketOptions,
+    uring: bool,
 ) -> BlockResult<IscsiDisk> {
     IscsiDisk::open(&IscsiOpenOptions {
         uri: &target.uri(),
         initiator_name: INITIATOR,
         readonly,
+        use_io_uring: uring,
         socket,
     })
 }
 
-fn open(target: &FakeTarget) -> (IscsiDisk, Box<dyn AsyncIo>) {
-    let disk = open_disk(target, false, IscsiSocketOptions::default()).unwrap();
+fn open(target: &FakeTarget, uring: bool) -> (IscsiDisk, Box<dyn AsyncIo>) {
+    let disk = open_disk(target, false, IscsiSocketOptions::default(), uring).unwrap();
     let io = disk.create_async_io(64).unwrap();
     (disk, io)
 }
@@ -564,7 +577,7 @@ fn pattern(len: usize, seed: u8) -> Vec<u8> {
 #[test]
 fn open_probes_the_lu() {
     let target = FakeTarget::start(Config::default());
-    let (disk, _io) = open(&target);
+    let (disk, _io) = open(&target, false);
     assert_eq!(disk.logical_size().unwrap(), SIZE as u64);
     let topology = disk.topology();
     assert_eq!(topology.logical_block_size, 512);
@@ -576,238 +589,269 @@ fn open_probes_the_lu() {
 
 #[test]
 fn write_then_read() {
-    for config in [
-        Config::default(),
-        // Small segments: immediate data, several R2Ts and Data-Out PDUs.
-        Config {
-            mrdsl: 1024,
-            r2t_size: 3072,
-            data_in_size: 1000,
-            ..Config::default()
-        },
-        Config {
-            immediate_data: false,
-            status_in_data_in: true,
-            ..Config::default()
-        },
-        // Commands larger than MaxBurstLength are split.
-        Config {
-            max_burst: 4096,
-            ..Config::default()
-        },
-    ] {
-        let target = FakeTarget::start(config.clone());
-        let (_disk, mut io) = open(&target);
-        let data = pattern(40 * BLOCK, 3);
-        assert_eq!(
-            write(io.as_mut(), 8 * BLOCK, data.clone(), 1),
-            data.len() as i32
-        );
-        assert_eq!(
-            &target.data.lock().unwrap()[8 * BLOCK..48 * BLOCK],
-            &data[..]
-        );
-        let (res, back) = read(io.as_mut(), 8 * BLOCK, data.len(), 2);
-        assert_eq!(res, data.len() as i32);
-        assert_eq!(back, data);
-        if config.mrdsl == 1024 {
-            assert_eq!(target.log(|l| l.largest_data_out), 1024);
+    for uring in engines() {
+        for config in [
+            Config::default(),
+            // Small segments: immediate data, several R2Ts and Data-Out PDUs.
+            Config {
+                mrdsl: 1024,
+                r2t_size: 3072,
+                data_in_size: 1000,
+                ..Config::default()
+            },
+            Config {
+                immediate_data: false,
+                status_in_data_in: true,
+                ..Config::default()
+            },
+            // Commands larger than MaxBurstLength are split.
+            Config {
+                max_burst: 4096,
+                ..Config::default()
+            },
+        ] {
+            let target = FakeTarget::start(config.clone());
+            let (_disk, mut io) = open(&target, uring);
+            let data = pattern(40 * BLOCK, 3);
+            assert_eq!(
+                write(io.as_mut(), 8 * BLOCK, data.clone(), 1),
+                data.len() as i32
+            );
+            assert_eq!(
+                &target.data.lock().unwrap()[8 * BLOCK..48 * BLOCK],
+                &data[..]
+            );
+            let (res, back) = read(io.as_mut(), 8 * BLOCK, data.len(), 2);
+            assert_eq!(res, data.len() as i32);
+            assert_eq!(back, data);
+            if config.mrdsl == 1024 {
+                assert_eq!(target.log(|l| l.largest_data_out), 1024);
+            }
         }
     }
 }
 
 #[test]
 fn pipelined_requests() {
-    let target = FakeTarget::start(Config {
-        mrdsl: 1024,
-        r2t_size: 2048,
-        max_burst: 4096,
-        data_in_size: 1000,
-        ..Config::default()
-    });
-    let (_disk, mut io) = open(&target);
-    let len = 24 * BLOCK;
-    for i in 0..8 {
-        let op = AsyncIoOperation::write_from_vec(
-            (i * len) as i64,
-            OwnedIoBuffer::from_vec(pattern(len, i as u8)),
-            i as u64,
-        );
-        io.submit_data_operation(op).unwrap();
-    }
-    for c in wait_n(io.as_mut(), 8) {
-        assert_eq!(c.result, len as i32, "write {}", c.user_data);
-    }
-    for i in 0..8 {
-        let op = AsyncIoOperation::read_to_vec(
-            (i * len) as i64,
-            OwnedIoBuffer::from_vec(vec![0; len]),
-            i as u64,
-        );
-        io.submit_data_operation(op).unwrap();
-    }
-    for c in wait_n(io.as_mut(), 8) {
-        assert_eq!(c.result, len as i32, "read {}", c.user_data);
-        let data = c.buffer.unwrap().as_slice().to_vec();
-        assert_eq!(data, pattern(len, c.user_data as u8));
+    for uring in engines() {
+        let target = FakeTarget::start(Config {
+            mrdsl: 1024,
+            r2t_size: 2048,
+            max_burst: 4096,
+            data_in_size: 1000,
+            ..Config::default()
+        });
+        let (_disk, mut io) = open(&target, uring);
+        let len = 24 * BLOCK;
+        for i in 0..8 {
+            let op = AsyncIoOperation::write_from_vec(
+                (i * len) as i64,
+                OwnedIoBuffer::from_vec(pattern(len, i as u8)),
+                i as u64,
+            );
+            io.submit_data_operation(op).unwrap();
+        }
+        for c in wait_n(io.as_mut(), 8) {
+            assert_eq!(c.result, len as i32, "write {}", c.user_data);
+        }
+        for i in 0..8 {
+            let op = AsyncIoOperation::read_to_vec(
+                (i * len) as i64,
+                OwnedIoBuffer::from_vec(vec![0; len]),
+                i as u64,
+            );
+            io.submit_data_operation(op).unwrap();
+        }
+        for c in wait_n(io.as_mut(), 8) {
+            assert_eq!(c.result, len as i32, "read {}", c.user_data);
+            let data = c.buffer.unwrap().as_slice().to_vec();
+            assert_eq!(data, pattern(len, c.user_data as u8));
+        }
     }
 }
 
 #[test]
 fn unaligned_request_fails() {
-    let target = FakeTarget::start(Config::default());
-    let (_disk, mut io) = open(&target);
-    assert_eq!(write(io.as_mut(), 100, vec![0; BLOCK], 1), -libc::EINVAL);
+    for uring in engines() {
+        let target = FakeTarget::start(Config::default());
+        let (_disk, mut io) = open(&target, uring);
+        assert_eq!(write(io.as_mut(), 100, vec![0; BLOCK], 1), -libc::EINVAL);
+    }
 }
 
 #[test]
 fn flush_and_write_same() {
-    let target = FakeTarget::start(Config {
-        max_write_same: 16,
-        ..Config::default()
-    });
-    let (_disk, mut io) = open(&target);
-    io.fsync(Some(1)).unwrap();
-    assert_eq!(wait(io.as_mut(), 1).result, 0);
-    io.fsync(None).unwrap();
+    for uring in engines() {
+        let target = FakeTarget::start(Config {
+            max_write_same: 16,
+            ..Config::default()
+        });
+        let (_disk, mut io) = open(&target, uring);
+        io.fsync(Some(1)).unwrap();
+        assert_eq!(wait(io.as_mut(), 1).result, 0);
+        io.fsync(None).unwrap();
 
-    io.punch_hole(4 * BLOCK as u64, 20 * BLOCK as u64, 2)
-        .unwrap();
-    assert_eq!(wait(io.as_mut(), 2).result, 0);
-    io.write_zeroes(100 * BLOCK as u64, BLOCK as u64, 3)
-        .unwrap();
-    assert_eq!(wait(io.as_mut(), 3).result, 0);
+        io.punch_hole(4 * BLOCK as u64, 20 * BLOCK as u64, 2)
+            .unwrap();
+        assert_eq!(wait(io.as_mut(), 2).result, 0);
+        io.write_zeroes(100 * BLOCK as u64, BLOCK as u64, 3)
+            .unwrap();
+        assert_eq!(wait(io.as_mut(), 3).result, 0);
 
-    let data = target.data.lock().unwrap().clone();
-    assert!(data[4 * BLOCK..24 * BLOCK].iter().all(|b| *b == 0));
-    assert!(data[100 * BLOCK..101 * BLOCK].iter().all(|b| *b == 0));
-    assert_ne!(data[24 * BLOCK], 0);
-    let commands = target.log(|l| l.commands.clone());
-    assert_eq!(
-        commands[commands.len() - 5..],
-        [0x35, 0x35, 0x93, 0x93, 0x93]
-    );
-    // WRITE SAME with UNMAP split by the 16 block limit, then one without.
-    assert_eq!(
-        target.log(|l| l.write_same_unmap.clone()),
-        [true, true, false]
-    );
+        let data = target.data.lock().unwrap().clone();
+        assert!(data[4 * BLOCK..24 * BLOCK].iter().all(|b| *b == 0));
+        assert!(data[100 * BLOCK..101 * BLOCK].iter().all(|b| *b == 0));
+        assert_ne!(data[24 * BLOCK], 0);
+        let commands = target.log(|l| l.commands.clone());
+        assert_eq!(
+            commands[commands.len() - 5..],
+            [0x35, 0x35, 0x93, 0x93, 0x93]
+        );
+        // WRITE SAME with UNMAP split by the 16 block limit, then one without.
+        assert_eq!(
+            target.log(|l| l.write_same_unmap.clone()),
+            [true, true, false]
+        );
+    }
 }
 
 #[test]
 fn unit_attention_is_retried() {
-    // Commands 0-7 belong to the probe, whose TEST UNIT READY is
-    // retried; 8 is the first engine command.
-    let target = FakeTarget::start(Config {
-        unit_attention_on: vec![0, 8, 9],
-        ..Config::default()
-    });
-    let (_disk, mut io) = open(&target);
-    let data = pattern(BLOCK, 9);
-    assert_eq!(write(io.as_mut(), 0, data.clone(), 1), BLOCK as i32);
-    assert_eq!(&target.data.lock().unwrap()[..BLOCK], &data[..]);
+    for uring in engines() {
+        // Commands 0-7 belong to the probe, whose TEST UNIT READY is
+        // retried; 8 is the first engine command.
+        let target = FakeTarget::start(Config {
+            unit_attention_on: vec![0, 8, 9],
+            ..Config::default()
+        });
+        let (_disk, mut io) = open(&target, uring);
+        let data = pattern(BLOCK, 9);
+        assert_eq!(write(io.as_mut(), 0, data.clone(), 1), BLOCK as i32);
+        assert_eq!(&target.data.lock().unwrap()[..BLOCK], &data[..]);
 
-    let target = FakeTarget::start(Config {
-        unit_attention_on: (7..20).collect(),
-        ..Config::default()
-    });
-    let (_disk, mut io) = open(&target);
-    assert_eq!(write(io.as_mut(), 0, vec![0; BLOCK], 1), -libc::EAGAIN);
+        let target = FakeTarget::start(Config {
+            unit_attention_on: (7..20).collect(),
+            ..Config::default()
+        });
+        let (_disk, mut io) = open(&target, uring);
+        assert_eq!(write(io.as_mut(), 0, vec![0; BLOCK], 1), -libc::EAGAIN);
+    }
 }
 
 #[test]
 fn closed_window_is_reopened_by_nop_in() {
-    let target = FakeTarget::start(Config {
-        closed_window: true,
-        ..Config::default()
-    });
-    let (_disk, mut io) = open(&target);
-    let (res, _) = read(io.as_mut(), 0, BLOCK, 1);
-    assert_eq!(res, BLOCK as i32);
-    assert_eq!(target.log(|l| l.nop_replies), 1);
+    for uring in engines() {
+        let target = FakeTarget::start(Config {
+            closed_window: true,
+            ..Config::default()
+        });
+        let (_disk, mut io) = open(&target, uring);
+        let (res, _) = read(io.as_mut(), 0, BLOCK, 1);
+        assert_eq!(res, BLOCK as i32);
+        assert_eq!(target.log(|l| l.nop_replies), 1);
+    }
 }
 
 #[test]
 fn ping_is_answered() {
-    // Command 6 is the last of the probe.
-    let target = FakeTarget::start(Config {
-        ping_after: Some(6),
-        ..Config::default()
-    });
-    let (_disk, mut io) = open(&target);
-    assert_eq!(read(io.as_mut(), 0, BLOCK, 1).0, BLOCK as i32);
-    assert_eq!(target.log(|l| l.nop_replies), 1);
+    for uring in engines() {
+        // Command 6 is the last of the probe.
+        let target = FakeTarget::start(Config {
+            ping_after: Some(6),
+            ..Config::default()
+        });
+        let (_disk, mut io) = open(&target, uring);
+        if uring {
+            // Answered without any request in flight.
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while target.log(|l| l.nop_replies) == 0 {
+                assert!(io.next_completed_request().is_none());
+                assert!(Instant::now() < deadline, "ping not answered");
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
+        assert_eq!(read(io.as_mut(), 0, BLOCK, 1).0, BLOCK as i32);
+        assert_eq!(target.log(|l| l.nop_replies), 1);
+    }
 }
 
 #[test]
 fn reconnects_on_reactivation() {
-    let target = FakeTarget::start(Config::default());
-    let (disk, io) = open(&target);
-    drop(io);
-    let mut io = disk.create_async_io(64).unwrap();
-    let (res, _) = read(io.as_mut(), 0, BLOCK, 1);
-    assert_eq!(res, BLOCK as i32);
-    drop(io);
-    let clone = disk.try_clone().unwrap();
-    let mut io = clone.create_async_io(64).unwrap();
-    assert_eq!(read(io.as_mut(), 0, BLOCK, 2).0, BLOCK as i32);
-    drop(io);
-    assert_eq!(target.log(|l| l.sessions), 3);
-    // Idle sessions log out.
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while target.log(|l| l.logouts) < 3 {
-        assert!(Instant::now() < deadline);
-        thread::sleep(Duration::from_millis(5));
+    for uring in engines() {
+        let target = FakeTarget::start(Config::default());
+        let (disk, io) = open(&target, uring);
+        drop(io);
+        let mut io = disk.create_async_io(64).unwrap();
+        let (res, _) = read(io.as_mut(), 0, BLOCK, 1);
+        assert_eq!(res, BLOCK as i32);
+        drop(io);
+        let clone = disk.try_clone().unwrap();
+        let mut io = clone.create_async_io(64).unwrap();
+        assert_eq!(read(io.as_mut(), 0, BLOCK, 2).0, BLOCK as i32);
+        drop(io);
+        assert_eq!(target.log(|l| l.sessions), 3);
+        // Idle sessions log out.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while target.log(|l| l.logouts) < 3 {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(5));
+        }
     }
 }
 
 #[test]
 fn lost_session_fails_fast() {
-    let target = FakeTarget::start(Config {
-        close_on: Some(8),
-        ..Config::default()
-    });
-    let (_disk, mut io) = open(&target);
-    assert_eq!(read(io.as_mut(), 0, BLOCK, 1).0, BLOCK as i32);
-    assert_eq!(read(io.as_mut(), 0, BLOCK, 2).0, -libc::EIO);
-    let start = Instant::now();
-    assert_eq!(write(io.as_mut(), 0, vec![0; BLOCK], 3), -libc::EIO);
-    assert!(start.elapsed() < Duration::from_millis(100));
+    for uring in engines() {
+        let target = FakeTarget::start(Config {
+            close_on: Some(8),
+            ..Config::default()
+        });
+        let (_disk, mut io) = open(&target, uring);
+        assert_eq!(read(io.as_mut(), 0, BLOCK, 1).0, BLOCK as i32);
+        assert_eq!(read(io.as_mut(), 0, BLOCK, 2).0, -libc::EIO);
+        let start = Instant::now();
+        assert_eq!(write(io.as_mut(), 0, vec![0; BLOCK], 3), -libc::EIO);
+        assert!(start.elapsed() < Duration::from_millis(100));
+    }
 }
 
 #[test]
 fn socket_timeout_fails_stalled_requests() {
-    let target = FakeTarget::start(Config {
-        stall_on: Some(7),
-        ..Config::default()
-    });
-    let socket = IscsiSocketOptions::new(None, Some(Duration::from_millis(200)), None);
-    let disk = open_disk(&target, false, socket).unwrap();
-    let mut io = disk.create_async_io(64).unwrap();
-    // An idle session outlives the socket timeout.
-    thread::sleep(Duration::from_millis(500));
-    assert!(io.next_completed_request().is_none());
-    let start = Instant::now();
-    assert_eq!(read(io.as_mut(), 0, BLOCK, 1).0, -libc::EIO);
-    assert!(start.elapsed() < Duration::from_secs(5));
-    let start = Instant::now();
-    assert_eq!(read(io.as_mut(), 0, BLOCK, 2).0, -libc::EIO);
-    assert!(start.elapsed() < Duration::from_millis(100));
-    // Teardown doesn't wait for the stalled target.
-    let start = Instant::now();
-    drop(io);
-    assert!(start.elapsed() < Duration::from_millis(100));
+    for uring in engines() {
+        let target = FakeTarget::start(Config {
+            stall_on: Some(7),
+            ..Config::default()
+        });
+        let socket = IscsiSocketOptions::new(None, Some(Duration::from_millis(200)), None);
+        let disk = open_disk(&target, false, socket, uring).unwrap();
+        let mut io = disk.create_async_io(64).unwrap();
+        // An idle session outlives the socket timeout.
+        thread::sleep(Duration::from_millis(500));
+        assert!(io.next_completed_request().is_none());
+        let start = Instant::now();
+        assert_eq!(read(io.as_mut(), 0, BLOCK, 1).0, -libc::EIO);
+        assert!(start.elapsed() < Duration::from_secs(5));
+        let start = Instant::now();
+        assert_eq!(read(io.as_mut(), 0, BLOCK, 2).0, -libc::EIO);
+        assert!(start.elapsed() < Duration::from_millis(100));
+        // Teardown doesn't wait for the stalled target.
+        let start = Instant::now();
+        drop(io);
+        assert!(start.elapsed() < Duration::from_millis(100));
+    }
 }
 
 #[test]
 fn hostile_data_in_kills_the_session() {
-    let target = FakeTarget::start(Config {
-        bad_offset_on: Some(7),
-        ..Config::default()
-    });
-    let (_disk, mut io) = open(&target);
-    assert_eq!(read(io.as_mut(), 0, 2 * BLOCK, 1).0, -libc::EIO);
-    assert_eq!(read(io.as_mut(), 0, BLOCK, 2).0, -libc::EIO);
+    for uring in engines() {
+        let target = FakeTarget::start(Config {
+            bad_offset_on: Some(7),
+            ..Config::default()
+        });
+        let (_disk, mut io) = open(&target, uring);
+        assert_eq!(read(io.as_mut(), 0, 2 * BLOCK, 1).0, -libc::EIO);
+        assert_eq!(read(io.as_mut(), 0, BLOCK, 2).0, -libc::EIO);
+    }
 }
 
 #[test]
@@ -817,24 +861,24 @@ fn open_failures() {
         write_protected: true,
         ..Config::default()
     });
-    let err = open_disk(&target, false, options).unwrap_err();
+    let err = open_disk(&target, false, options, false).unwrap_err();
     assert!(
         err.to_string().contains("write protected") || format!("{err:?}").contains("ReadOnlyLu")
     );
-    open_disk(&target, true, options).unwrap();
+    open_disk(&target, true, options, false).unwrap();
 
     let target = FakeTarget::start(Config {
         require_chap: true,
         ..Config::default()
     });
-    let err = open_disk(&target, false, options).unwrap_err();
+    let err = open_disk(&target, false, options, false).unwrap_err();
     assert!(format!("{err:?}").contains("AuthRequired"), "{err:?}");
 
     let target = FakeTarget::start(Config {
         lbpws: false,
         ..Config::default()
     });
-    let (disk, _io) = open(&target);
+    let (disk, _io) = open(&target, false);
     assert!(!disk.supports_sparse_operations());
 }
 
@@ -845,7 +889,7 @@ fn redirect_is_followed_once() {
         redirect_to: Some(real.port),
         ..Config::default()
     });
-    let (_disk, mut io) = open(&redirector);
+    let (_disk, mut io) = open(&redirector, false);
     assert_eq!(read(io.as_mut(), 0, BLOCK, 1).0, BLOCK as i32);
     assert_eq!(real.log(|l| l.sessions), 1);
 
@@ -853,6 +897,6 @@ fn redirect_is_followed_once() {
         redirect_to: Some(redirector.port),
         ..Config::default()
     });
-    let err = open_disk(&looping, false, IscsiSocketOptions::default()).unwrap_err();
+    let err = open_disk(&looping, false, IscsiSocketOptions::default(), false).unwrap_err();
     assert!(format!("{err:?}").contains("TooManyRedirects"), "{err:?}");
 }
