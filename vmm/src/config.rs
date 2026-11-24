@@ -17,6 +17,7 @@ use arch::CpuProfileConfig;
 #[cfg(target_arch = "x86_64")]
 use arch::CpuidOverride;
 use block::ImageType;
+use block::formats::iscsi::{IscsiUri, IscsiUriError, check_iscsi_name};
 use block::formats::nbd::{MAX_TCP_KEEPALIVE_COUNT, MAX_TCP_KEEPALIVE_SECS, NbdUri, NbdUriError};
 use log::warn;
 #[cfg(target_arch = "x86_64")]
@@ -472,21 +473,42 @@ pub enum ValidationError {
     /// O_DIRECT has no meaning for NBD disks
     #[error("direct=on is not supported for NBD disks")]
     NbdDirectNotSupported,
-    /// NBD socket options are only meaningful for NBD disks
-    #[error("Disk option {0} requires nbd")]
-    NbdOptionWithoutNbd(&'static str),
+    /// Socket options are only meaningful for network disks
+    #[error("Disk option {0} requires nbd or iscsi")]
+    SocketOptionWithoutNetworkDisk(&'static str),
     /// Keep-alive is a TCP feature
     #[error("Disk option {0} requires a TCP NBD URI")]
     NbdTcpKeepaliveWithoutTcp(&'static str),
     /// Keep-alive parameters need keep-alive to be enabled
     #[error("Disk option {0} requires tcp_keepalive=on")]
-    NbdTcpKeepaliveDisabled(&'static str),
-    /// Zero is not a valid NBD timeout or keep-alive value
+    TcpKeepaliveDisabled(&'static str),
+    /// Zero is not a valid timeout or keep-alive value
     #[error("Disk option {0} must not be 0")]
-    NbdOptionZero(&'static str),
+    SocketOptionZero(&'static str),
     /// The value exceeds what Linux accepts
     #[error("Disk option {0}={1} exceeds the maximum of {2}")]
-    NbdOptionTooLarge(&'static str, u32, u32),
+    SocketOptionTooLarge(&'static str, u32, u32),
+    /// iSCSI disks have neither a local path nor another backend
+    #[error("Disk iscsi option cannot be combined with path, nbd or vhost-user")]
+    IscsiWithOtherBackend,
+    /// The iSCSI URI could not be parsed
+    #[error("Invalid iSCSI URI \"{0}\"")]
+    InvalidIscsiUri(String, #[source] IscsiUriError),
+    /// The initiator name identifies the VM to the target
+    #[error("Disk option iscsi requires iscsi_initiator_name")]
+    IscsiInitiatorNameRequired,
+    /// The initiator name is not a valid iSCSI name
+    #[error("Invalid iSCSI initiator name \"{0}\"")]
+    InvalidIscsiInitiatorName(String),
+    /// The initiator name is only meaningful for iSCSI disks
+    #[error("Disk option iscsi_initiator_name requires iscsi")]
+    IscsiInitiatorNameWithoutIscsi,
+    /// iSCSI logical units are always raw
+    #[error("Image type {0} is not supported for iSCSI disks, only raw is")]
+    IscsiImageTypeNotRaw(ImageType),
+    /// O_DIRECT has no meaning for iSCSI disks
+    #[error("direct=on is not supported for iSCSI disks")]
+    IscsiDirectNotSupported,
     /// The specified I/O port was invalid. It should be provided in hex, such as `0xe9`.
     #[cfg(target_arch = "x86_64")]
     #[error("The IO port was not properly provided in hex or a `0x` prefix is missing: {0}")]
@@ -1662,7 +1684,8 @@ impl PciDeviceCommonConfig {
 
 impl DiskConfig {
     pub const SYNTAX: &'static str = "Disk parameters \
-        \"path=<disk_image_path>,nbd=<nbd_uri>,readonly=on|off,direct=on|off,iommu=off|virtio,\
+        \"path=<disk_image_path>,nbd=<nbd_uri>,iscsi=<iscsi_uri>,\
+        iscsi_initiator_name=<iqn>,readonly=on|off,direct=on|off,iommu=off|virtio,\
         handshake_timeout=<seconds>,socket_timeout=<seconds>,tcp_keepalive=on|off,\
         tcp_keepalive_idle=<seconds>,tcp_keepalive_interval=<seconds>,\
         tcp_keepalive_count=<probes>,\
@@ -1686,6 +1709,8 @@ impl DiskConfig {
         parser
             .add("path")
             .add("nbd")
+            .add("iscsi")
+            .add("iscsi_initiator_name")
             .add("handshake_timeout")
             .add("socket_timeout")
             .add("tcp_keepalive")
@@ -1715,6 +1740,8 @@ impl DiskConfig {
 
         let path = parser.get("path").map(PathBuf::from);
         let nbd = parser.get("nbd");
+        let iscsi = parser.get("iscsi");
+        let iscsi_initiator_name = parser.get("iscsi_initiator_name");
         let handshake_timeout = parser
             .convert("handshake_timeout")
             .map_err(Error::ParseDisk)?;
@@ -1792,8 +1819,8 @@ impl DiskConfig {
             parser
                 .convert::<ImageType>("image_type")
                 .map_err(Error::ParseDisk)?
-                .unwrap_or(if nbd.is_some() {
-                    // NBD exports are always exposed as raw data.
+                .unwrap_or(if nbd.is_some() || iscsi.is_some() {
+                    // NBD exports and iSCSI LUs are always exposed as raw data.
                     ImageType::Raw
                 } else {
                     ImageType::Unknown
@@ -1826,6 +1853,8 @@ impl DiskConfig {
             pci_common,
             path,
             nbd,
+            iscsi,
+            iscsi_initiator_name,
             handshake_timeout,
             socket_timeout,
             tcp_keepalive,
@@ -1852,10 +1881,11 @@ impl DiskConfig {
         })
     }
 
-    /// Returns the NBD socket options that are set, with their values.
+    /// Returns the NBD and iSCSI socket options that are set, with their
+    /// values.
     ///
     /// `tcp_keepalive` is reported with the value 1.
-    fn nbd_socket_options(&self) -> Vec<(&'static str, u64)> {
+    fn socket_options(&self) -> Vec<(&'static str, u64)> {
         [
             ("handshake_timeout", self.handshake_timeout),
             ("socket_timeout", self.socket_timeout),
@@ -1875,17 +1905,19 @@ impl DiskConfig {
         .collect()
     }
 
-    fn validate_nbd_socket_options(&self, uri: &NbdUri) -> ValidationResult<()> {
-        for (name, value) in self.nbd_socket_options() {
+    /// Validates the socket options; `tcp` tells whether the disk is
+    /// reached over TCP.
+    fn validate_socket_options(&self, tcp: bool) -> ValidationResult<()> {
+        for (name, value) in self.socket_options() {
             if value == 0 {
-                return Err(ValidationError::NbdOptionZero(name));
+                return Err(ValidationError::SocketOptionZero(name));
             }
             if name.starts_with("tcp_") {
-                if uri.socket_path().is_some() {
+                if !tcp {
                     return Err(ValidationError::NbdTcpKeepaliveWithoutTcp(name));
                 }
                 if !self.tcp_keepalive {
-                    return Err(ValidationError::NbdTcpKeepaliveDisabled(name));
+                    return Err(ValidationError::TcpKeepaliveDisabled(name));
                 }
             }
         }
@@ -1909,7 +1941,7 @@ impl DiskConfig {
             if let Some(value) = value
                 && value > max
             {
-                return Err(ValidationError::NbdOptionTooLarge(name, value, max));
+                return Err(ValidationError::SocketOptionTooLarge(name, value, max));
             }
         }
         Ok(())
@@ -1978,14 +2010,41 @@ impl DiskConfig {
             ));
         }
 
-        if let Some(nbd) = &self.nbd {
+        if let Some(iscsi) = &self.iscsi {
+            if self.path.is_some()
+                || self.nbd.is_some()
+                || self.vhost_user
+                || self.vhost_socket.is_some()
+            {
+                return Err(ValidationError::IscsiWithOtherBackend);
+            }
+            iscsi
+                .parse::<IscsiUri>()
+                .map_err(|e| ValidationError::InvalidIscsiUri(iscsi.clone(), e))?;
+            match &self.iscsi_initiator_name {
+                None => return Err(ValidationError::IscsiInitiatorNameRequired),
+                Some(name) if !check_iscsi_name(name) => {
+                    return Err(ValidationError::InvalidIscsiInitiatorName(name.clone()));
+                }
+                Some(_) => {}
+            }
+            self.validate_socket_options(true)?;
+            if !matches!(self.image_type, ImageType::Raw | ImageType::Unknown) {
+                return Err(ValidationError::IscsiImageTypeNotRaw(self.image_type));
+            }
+            if self.direct {
+                return Err(ValidationError::IscsiDirectNotSupported);
+            }
+        } else if self.iscsi_initiator_name.is_some() {
+            return Err(ValidationError::IscsiInitiatorNameWithoutIscsi);
+        } else if let Some(nbd) = &self.nbd {
             if self.path.is_some() || self.vhost_user || self.vhost_socket.is_some() {
                 return Err(ValidationError::NbdWithPathOrVhostUser);
             }
             let uri = nbd
                 .parse::<NbdUri>()
                 .map_err(|e| ValidationError::InvalidNbdUri(nbd.clone(), e))?;
-            self.validate_nbd_socket_options(&uri)?;
+            self.validate_socket_options(uri.socket_path().is_none())?;
             if !matches!(self.image_type, ImageType::Raw | ImageType::Unknown) {
                 return Err(ValidationError::NbdImageTypeNotRaw(self.image_type));
             }
@@ -1993,8 +2052,8 @@ impl DiskConfig {
                 return Err(ValidationError::NbdDirectNotSupported);
             }
         } else {
-            if let Some(&(name, _)) = self.nbd_socket_options().first() {
-                return Err(ValidationError::NbdOptionWithoutNbd(name));
+            if let Some(&(name, _)) = self.socket_options().first() {
+                return Err(ValidationError::SocketOptionWithoutNetworkDisk(name));
             }
             if !self.vhost_user && self.image_type == ImageType::Unknown {
                 return Err(ValidationError::ImageTypeRequired);
@@ -5779,6 +5838,8 @@ pub(crate) mod tests {
             pci_common: PciDeviceCommonConfig::default(),
             path: Some(PathBuf::from("/path/to_file")),
             nbd: None,
+            iscsi: None,
+            iscsi_initiator_name: None,
             handshake_timeout: None,
             socket_timeout: None,
             tcp_keepalive: false,
@@ -5842,6 +5903,20 @@ pub(crate) mod tests {
                 tcp_keepalive_idle: Some(60),
                 tcp_keepalive_interval: Some(5),
                 tcp_keepalive_count: Some(4),
+                image_type: ImageType::Raw,
+                ..disk_fixture()
+            }
+        );
+        assert_eq!(
+            DiskConfig::parse(
+                "iscsi=iscsi://10.0.0.1/iqn.2026-01.com.example:tgt/1,\
+                 iscsi_initiator_name=iqn.2026-01.com.example:vm1,socket_timeout=30"
+            )?,
+            DiskConfig {
+                path: None,
+                iscsi: Some("iscsi://10.0.0.1/iqn.2026-01.com.example:tgt/1".to_owned()),
+                iscsi_initiator_name: Some("iqn.2026-01.com.example:vm1".to_owned()),
+                socket_timeout: Some(30),
                 image_type: ImageType::Raw,
                 ..disk_fixture()
             }
@@ -8451,7 +8526,9 @@ id=\"{id}\",pci_segment={pci_segment},queue_sizes={queue_sizes}"
         }]);
         assert_eq!(
             invalid_config.validate(),
-            Err(ValidationError::NbdOptionWithoutNbd("socket_timeout"))
+            Err(ValidationError::SocketOptionWithoutNetworkDisk(
+                "socket_timeout"
+            ))
         );
 
         invalid_config.disks = Some(vec![DiskConfig {
@@ -8469,9 +8546,7 @@ id=\"{id}\",pci_segment={pci_segment},queue_sizes={queue_sizes}"
         }]);
         assert_eq!(
             invalid_config.validate(),
-            Err(ValidationError::NbdTcpKeepaliveDisabled(
-                "tcp_keepalive_idle"
-            ))
+            Err(ValidationError::TcpKeepaliveDisabled("tcp_keepalive_idle"))
         );
 
         for (disk, name) in [
@@ -8514,7 +8589,7 @@ id=\"{id}\",pci_segment={pci_segment},queue_sizes={queue_sizes}"
             invalid_config.disks = Some(vec![disk]);
             assert_eq!(
                 invalid_config.validate(),
-                Err(ValidationError::NbdOptionZero(name))
+                Err(ValidationError::SocketOptionZero(name))
             );
         }
 
@@ -8550,9 +8625,106 @@ id=\"{id}\",pci_segment={pci_segment},queue_sizes={queue_sizes}"
             invalid_config.disks = Some(vec![disk]);
             assert_eq!(
                 invalid_config.validate(),
-                Err(ValidationError::NbdOptionTooLarge(name, value, max))
+                Err(ValidationError::SocketOptionTooLarge(name, value, max))
             );
         }
+
+        // iSCSI disks.
+        let iscsi_disk = DiskConfig {
+            path: None,
+            iscsi: Some("iscsi://host/iqn.2026-01.com.example:tgt/1".to_owned()),
+            iscsi_initiator_name: Some("iqn.2026-01.com.example:vm1".to_owned()),
+            handshake_timeout: Some(5),
+            socket_timeout: Some(30),
+            tcp_keepalive: true,
+            tcp_keepalive_idle: Some(60),
+            ..disk_fixture()
+        };
+        let mut still_valid_config = valid_config.clone();
+        still_valid_config.disks = Some(vec![iscsi_disk.clone()]);
+        still_valid_config.validate().unwrap();
+
+        let mut invalid_config = valid_config.clone();
+        for (disk, error) in [
+            (
+                DiskConfig {
+                    path: Some(PathBuf::from("/path/to_file")),
+                    ..iscsi_disk.clone()
+                },
+                ValidationError::IscsiWithOtherBackend,
+            ),
+            (
+                DiskConfig {
+                    nbd: Some("nbd://host/vol0".to_owned()),
+                    ..iscsi_disk.clone()
+                },
+                ValidationError::IscsiWithOtherBackend,
+            ),
+            (
+                DiskConfig {
+                    iscsi_initiator_name: None,
+                    ..iscsi_disk.clone()
+                },
+                ValidationError::IscsiInitiatorNameRequired,
+            ),
+            (
+                DiskConfig {
+                    iscsi_initiator_name: Some("vm1".to_owned()),
+                    ..iscsi_disk.clone()
+                },
+                ValidationError::InvalidIscsiInitiatorName("vm1".to_owned()),
+            ),
+            (
+                DiskConfig {
+                    image_type: ImageType::Qcow2,
+                    ..iscsi_disk.clone()
+                },
+                ValidationError::IscsiImageTypeNotRaw(ImageType::Qcow2),
+            ),
+            (
+                DiskConfig {
+                    direct: true,
+                    ..iscsi_disk.clone()
+                },
+                ValidationError::IscsiDirectNotSupported,
+            ),
+            (
+                DiskConfig {
+                    socket_timeout: Some(0),
+                    ..iscsi_disk.clone()
+                },
+                ValidationError::SocketOptionZero("socket_timeout"),
+            ),
+            (
+                DiskConfig {
+                    tcp_keepalive: false,
+                    ..iscsi_disk.clone()
+                },
+                ValidationError::TcpKeepaliveDisabled("tcp_keepalive_idle"),
+            ),
+            (
+                DiskConfig {
+                    iscsi_initiator_name: Some("iqn.2026-01.com.example:vm1".to_owned()),
+                    ..raw_disk_fixture()
+                },
+                ValidationError::IscsiInitiatorNameWithoutIscsi,
+            ),
+        ] {
+            invalid_config.disks = Some(vec![disk]);
+            assert_eq!(invalid_config.validate(), Err(error));
+        }
+
+        invalid_config.disks = Some(vec![DiskConfig {
+            iscsi: Some("iscsi://user@host/iqn.2026-01.com.example:tgt".to_owned()),
+            ..iscsi_disk
+        }]);
+        assert!(matches!(
+            invalid_config.validate(),
+            Err(ValidationError::InvalidIscsiUri(
+                _,
+                IscsiUriError::Credentials
+            ))
+        ));
 
         let mut still_valid_config = valid_config.clone();
         still_valid_config.disks = Some(vec![DiskConfig {

@@ -461,10 +461,14 @@ pub struct DiskConfig {
     pub path: Option<PathBuf>,
     #[serde(default)]
     pub nbd: Option<String>,
-    /// NBD connect and handshake timeout in seconds.
+    #[serde(default)]
+    pub iscsi: Option<String>,
+    #[serde(default)]
+    pub iscsi_initiator_name: Option<String>,
+    /// NBD or iSCSI connect and handshake timeout in seconds.
     #[serde(default)]
     pub handshake_timeout: Option<u64>,
-    /// NBD socket operation timeout in seconds.
+    /// NBD or iSCSI socket operation timeout in seconds.
     #[serde(default)]
     pub socket_timeout: Option<u64>,
     #[serde(default)]

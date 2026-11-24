@@ -44,7 +44,11 @@ use arch::{DeviceType, MmioDeviceInfo};
 use arch::{NumaNodes, layout};
 use block::ImageType;
 use block::error::BlockError;
-use block::factory::{DiskOpenOptions, NbdDiskOpenOptions, open_disk, open_nbd_disk};
+use block::factory::{
+    DiskOpenOptions, IscsiDiskOpenOptions, NbdDiskOpenOptions, open_disk, open_iscsi_disk,
+    open_nbd_disk,
+};
+use block::formats::iscsi::{IscsiSocketOptions, IscsiTcpKeepalive};
 use block::formats::nbd::{NbdSocketOptions, TcpKeepalive};
 #[cfg(target_arch = "aarch64")]
 use devices::acpi_tad;
@@ -3030,6 +3034,27 @@ impl DeviceManager {
                 .map_err(DeviceManagerError::Disk)?;
                 // The URI identifies the disk in logs, snapshots and the serial.
                 (disk, PathBuf::from(uri))
+            } else if let Some(uri) = disk_cfg.iscsi.as_ref() {
+                let disk = open_iscsi_disk(&IscsiDiskOpenOptions {
+                    uri,
+                    initiator_name: disk_cfg.iscsi_initiator_name.as_deref().unwrap_or_default(),
+                    readonly: disk_cfg.readonly,
+                    disable_io_uring: disk_cfg.disable_io_uring,
+                    socket: IscsiSocketOptions::new(
+                        disk_cfg.handshake_timeout.map(Duration::from_secs),
+                        disk_cfg.socket_timeout.map(Duration::from_secs),
+                        disk_cfg.tcp_keepalive.then(|| {
+                            IscsiTcpKeepalive::new(
+                                disk_cfg.tcp_keepalive_idle,
+                                disk_cfg.tcp_keepalive_interval,
+                                disk_cfg.tcp_keepalive_count,
+                            )
+                        }),
+                    ),
+                })
+                .map_err(DeviceManagerError::Disk)?;
+                // The URI identifies the disk in logs, snapshots and the serial.
+                (disk, PathBuf::from(uri))
             } else {
                 let disk_path = disk_cfg
                     .path
@@ -3052,10 +3077,15 @@ impl DeviceManager {
                 (disk, disk_path.clone())
             };
 
+            // iSCSI commands address whole logical blocks.
             if let Some(guest_block_size) = disk_cfg.guest_block_size
-                && disk_cfg.direct
-                && (!disk_cfg.readonly
-                    || matches!(disk_cfg.image_type, ImageType::Raw | ImageType::FixedVhd))
+                && (disk_cfg.iscsi.is_some()
+                    || (disk_cfg.direct
+                        && (!disk_cfg.readonly
+                            || matches!(
+                                disk_cfg.image_type,
+                                ImageType::Raw | ImageType::FixedVhd
+                            ))))
                 && u64::from(guest_block_size) < disk.topology().logical_block_size
             {
                 return Err(DeviceManagerError::GuestBlockSizeBelowBackend);

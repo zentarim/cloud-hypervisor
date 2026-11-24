@@ -1313,18 +1313,24 @@ components:
         nbd:
           type: string
           description: NBD URI of a remote export used instead of path, e.g. nbd://host:10809/export or nbd+unix:///export?socket=/path
+        iscsi:
+          type: string
+          description: iSCSI URI of a remote logical unit used instead of path, e.g. iscsi://host:3260/iqn.2026-01.com.example:target/1
+        iscsi_initiator_name:
+          type: string
+          description: iSCSI name of the initiator, required with iscsi, e.g. iqn.2026-01.com.example:vm1
         handshake_timeout:
           type: integer
           format: int64
-          description: NBD connect and handshake timeout in seconds
+          description: NBD or iSCSI connect and handshake timeout in seconds
           default: 10
         socket_timeout:
           type: integer
           format: int64
-          description: NBD socket operation timeout in seconds, none if unset
+          description: NBD or iSCSI socket operation timeout in seconds, none if unset
         tcp_keepalive:
           type: boolean
-          description: Enable TCP keep-alive on NBD connections
+          description: Enable TCP keep-alive on NBD or iSCSI connections
           default: false
         tcp_keepalive_idle:
           type: integer
