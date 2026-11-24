@@ -2248,6 +2248,18 @@ mod common_parallel {
     }
 
     #[test]
+    fn test_virtio_block_iscsi() {
+        let guest = basic_regular_guest!(JAMMY_IMAGE_NAME);
+        _test_virtio_block_iscsi(&guest, 1);
+    }
+
+    #[test]
+    fn test_virtio_block_iscsi_multiple_queues() {
+        let guest = basic_regular_guest!(JAMMY_IMAGE_NAME).with_cpu(2);
+        _test_virtio_block_iscsi(&guest, 2);
+    }
+
+    #[test]
     fn test_virtio_block_dynamic_vhdx_expand() {
         let guest = basic_regular_guest!(JAMMY_IMAGE_NAME);
         _test_virtio_block_dynamic_vhdx_expand(&guest);

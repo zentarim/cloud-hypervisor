@@ -5,10 +5,10 @@
 use std::ffi::{CStr, CString};
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, TcpListener};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command};
+use std::process::{Child, Command, Stdio};
 use std::string::String;
 use std::sync::mpsc;
 use std::time::Duration;
@@ -2166,6 +2166,160 @@ pub(crate) fn _test_virtio_block_dynamic_vhdx_expand(guest: &Guest) {
     handle_child_output(r, &output);
 
     disk_check_consistency(vhdx_path, None);
+}
+
+pub(crate) fn _test_virtio_block_iscsi(guest: &Guest, num_queues: usize) {
+    const DISK_SIZE: u64 = 64 << 20;
+    const PATTERN: &str = "cloud-hypervisor-iscsi-test";
+    const PATTERN_SECTOR: usize = 2048;
+    const TARGET: &str = "iqn.2026-01.org.cloudhypervisor:test";
+    const INITIATOR: &str = "iqn.2026-01.org.cloudhypervisor:guest";
+
+    let img_path = guest.tmp_dir.as_path().join("iscsi.img");
+    let ipc_path = guest.tmp_dir.as_path().join("tgtd");
+    let img = img_path.to_str().unwrap();
+
+    let res = Command::new("qemu-img")
+        .args(["create", "-f", "raw", img, &DISK_SIZE.to_string()])
+        .output()
+        .expect("Expect creating raw image");
+    assert!(res.status.success(), "qemu-img create failed: {res:?}");
+
+    let port = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+
+    // A private portal and management socket keep this tgtd apart from
+    // any other. tgtd pings every session each second and drops those
+    // that leave three pings unanswered, so idle sessions must answer.
+    let mut tgtd = Command::new("tgtd")
+        .args([
+            "-f",
+            "--iscsi",
+            &format!("portal=127.0.0.1:{port},nop_interval=1,nop_count=3"),
+        ])
+        .env("TGT_IPC_SOCKET", &ipc_path)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("Expect starting tgtd");
+    let tgtadm = |args: &[&str]| {
+        Command::new("tgtadm")
+            .env("TGT_IPC_SOCKET", &ipc_path)
+            .args(["--lld", "iscsi"])
+            .args(args)
+            .output()
+            .is_ok_and(|o| o.status.success())
+    };
+    assert!(wait_until(Duration::from_secs(10), || tgtadm(&[
+        "--op", "show", "--mode", "target"
+    ])));
+    // LUN 0 is the controller of the target, the image is LUN 1.
+    for args in [
+        &[
+            "--op", "new", "--mode", "target", "--tid", "1", "-T", TARGET,
+        ][..],
+        &[
+            "--op",
+            "new",
+            "--mode",
+            "logicalunit",
+            "--tid",
+            "1",
+            "--lun",
+            "1",
+            "-b",
+            img,
+        ],
+        &[
+            "--op", "bind", "--mode", "target", "--tid", "1", "-I", "ALL",
+        ],
+    ] {
+        assert!(tgtadm(args), "tgtadm {args:?} failed");
+    }
+
+    let mut cloud_child = GuestCommand::new(guest)
+        .default_cpus()
+        .default_memory()
+        .default_kernel_cmdline()
+        .default_disks()
+        .args([
+            "--disk",
+            format!(
+                "iscsi=iscsi://127.0.0.1:{port}/{TARGET}/1,iscsi_initiator_name={INITIATOR},\
+                 num_queues={num_queues},socket_timeout=5"
+            )
+            .as_str(),
+        ])
+        .default_net()
+        .capture_output()
+        .spawn()
+        .unwrap();
+
+    let r = panic::catch_unwind(|| {
+        guest.wait_vm_boot().unwrap();
+
+        // Check both if /dev/vdc exists and if the block size is 64 MiB.
+        assert_eq!(
+            guest
+                .ssh_command("lsblk | grep vdc | grep -c 64M")
+                .unwrap()
+                .trim()
+                .parse::<u32>()
+                .unwrap_or_default(),
+            1
+        );
+
+        let queue_count = || {
+            guest
+                .ssh_command("ls -ll /sys/block/vdc/mq | grep ^d | wc -l")
+                .unwrap()
+                .trim()
+                .parse::<usize>()
+                .unwrap_or_default()
+        };
+        assert_eq!(queue_count(), num_queues);
+
+        guest
+            .ssh_command(&format!(
+                "printf {PATTERN} | sudo dd of=/dev/vdc bs=512 seek={PATTERN_SECTOR} conv=fsync"
+            ))
+            .unwrap();
+
+        let read_pattern = || {
+            guest
+                .ssh_command(&format!(
+                    "sudo dd if=/dev/vdc bs=512 skip={PATTERN_SECTOR} count=1 iflag=direct \
+                     status=none | head -c {}",
+                    PATTERN.len()
+                ))
+                .unwrap()
+        };
+
+        // Idle sessions outlive the socket timeout and tgtd's pings.
+        thread::sleep(Duration::from_secs(10));
+        assert_eq!(read_pattern(), PATTERN);
+
+        // Rebooting resets the device, which logs in new sessions.
+        guest.reboot_linux(0);
+
+        assert_eq!(queue_count(), num_queues);
+        assert_eq!(read_pattern(), PATTERN);
+    });
+
+    kill_child(&mut cloud_child);
+    let output = cloud_child.wait_with_output().unwrap();
+    let _ = tgtd.kill();
+    let _ = tgtd.wait();
+
+    handle_child_output(r, &output);
+
+    // The data written by the guest landed in the image served over iSCSI.
+    let data = fs::read(&img_path).unwrap();
+    let start = PATTERN_SECTOR * 512;
+    assert_eq!(&data[start..start + PATTERN.len()], PATTERN.as_bytes());
 }
 
 pub(crate) fn _test_virtio_block_nbd(guest: &Guest, num_queues: usize) {

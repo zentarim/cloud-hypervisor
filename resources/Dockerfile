@@ -38,6 +38,7 @@ RUN apt-get update \
         bison \
         libelf-dev \
         qemu-utils \
+        tgt \
         libglib2.0-dev \
         libpixman-1-dev \
         libseccomp-dev \
