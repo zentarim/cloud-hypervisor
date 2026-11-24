@@ -8,6 +8,7 @@
 //! Each format lives in its own submodule with a `DiskFile` wrapper,
 //! format specific internals, and sync/async I/O workers.
 
+pub mod iscsi;
 pub mod nbd;
 pub mod qcow;
 pub mod raw;

@@ -21,6 +21,7 @@ use log::{info, warn};
 use crate::block_io_uring_is_supported;
 use crate::disk_file::AsyncFullDiskFile;
 use crate::error::{BlockError, BlockErrorKind, BlockResult};
+use crate::formats::iscsi::{IscsiDisk, IscsiOpenOptions, IscsiSocketOptions};
 #[cfg(feature = "io_uring")]
 use crate::formats::nbd::io_uring_supported as nbd_io_uring_supported;
 use crate::formats::nbd::{NbdDisk, NbdOpenOptions, NbdSocketOptions};
@@ -53,6 +54,16 @@ pub struct NbdDiskOpenOptions<'a> {
     pub socket: NbdSocketOptions,
     /// Number of virtio queues, each using its own connection.
     pub num_queues: usize,
+}
+
+/// Options for opening an iSCSI logical unit via [`open_iscsi_disk`].
+pub struct IscsiDiskOpenOptions<'a> {
+    /// iSCSI URI, e.g. `iscsi://host:3260/iqn.2026-01.com.example:tgt/1`.
+    pub uri: &'a str,
+    /// iSCSI name of the initiator.
+    pub initiator_name: &'a str,
+    pub readonly: bool,
+    pub socket: IscsiSocketOptions,
 }
 
 /// Returns true when io_uring is supported on the running kernel.
@@ -141,6 +152,25 @@ pub fn open_nbd_disk(options: &NbdDiskOpenOptions<'_>) -> BlockResult<Box<dyn As
     } else {
         info!("Opening NBD disk with synchronous backend");
     }
+    Ok(Box::new(disk))
+}
+
+/// Log in to an iSCSI logical unit and construct the appropriate async
+/// backend.
+///
+/// - Logs in and queries the logical unit to learn its size, block size
+///   and limits.
+/// - Rejects write protected logical units for writable disks.
+pub fn open_iscsi_disk(
+    options: &IscsiDiskOpenOptions<'_>,
+) -> BlockResult<Box<dyn AsyncFullDiskFile>> {
+    let disk = IscsiDisk::open(&IscsiOpenOptions {
+        uri: options.uri,
+        initiator_name: options.initiator_name,
+        readonly: options.readonly,
+        socket: options.socket,
+    })?;
+    info!("Opening iSCSI disk with synchronous backend");
     Ok(Box::new(disk))
 }
 
